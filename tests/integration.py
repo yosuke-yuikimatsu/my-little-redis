@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""
+Интеграционные тесты для my-little-redis.
+
+Два уровня:
+  - redis-py  : функциональные проверки (happy path, типы, TTL, WRONGTYPE).
+                Заодно проверяет совместимость с настоящим клиентом.
+  - сырые сокеты : то, что библиотека сформировать не может —
+                   битый протокол, фрагментация, пайплайнинг.
+
+Запуск:
+    python3 -m venv .venv
+    source .venv/bin/activate
+    pip install redis
+    python3 test_server.py [путь_к_бинарнику]
+
+Если бинарник не указан, берётся ../target/debug/my-little-redis
+(сервер собирается заранее: cargo build).
+"""
+
+import os
+import socket
+import subprocess
+import sys
+import time
+
+import redis
+
+HOST = "127.0.0.1"
+PORT = 6379
+
+passed = 0
+failed = 0
+
+
+# ----------------------------------------------------------------------
+# инфраструктура
+# ----------------------------------------------------------------------
+def wait_for_port(host, port, timeout=10.0):
+    """Ждём, пока сервер забиндит порт, вместо слепого sleep."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=0.5):
+                return True
+        except OSError:
+            time.sleep(0.05)
+    return False
+
+
+def start_server(binary):
+    proc = subprocess.Popen(
+        [binary],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if not wait_for_port(HOST, PORT):
+        proc.terminate()
+        proc.wait()
+        raise RuntimeError("server did not start / bind port in time")
+    return proc
+
+
+def check(name, got, expected):
+    global passed, failed
+    if got == expected:
+        passed += 1
+        print(f"  ok   {name}")
+    else:
+        failed += 1
+        print(f"  FAIL {name}")
+        print(f"         expected: {expected!r}")
+        print(f"         got:      {got!r}")
+
+
+def check_true(name, cond):
+    check(name, bool(cond), True)
+
+
+# ----------------------------------------------------------------------
+# сырой сокет: точные байты, фрагментация, мусор
+# ----------------------------------------------------------------------
+def conn():
+    return socket.create_connection((HOST, PORT), timeout=2)
+
+
+def recv_exact(sock, n, timeout=2.0):
+    """Читаем ровно n байт (или сколько успеем до таймаута)."""
+    sock.settimeout(timeout)
+    out = b""
+    try:
+        while len(out) < n:
+            chunk = sock.recv(n - len(out))
+            if not chunk:
+                break
+            out += chunk
+    except socket.timeout:
+        pass
+    return out
+
+
+def resp_cmd(*parts):
+    """Строим RESP-фрейм Array of BulkStrings из строк."""
+    out = f"*{len(parts)}\r\n".encode()
+    for p in parts:
+        b = p.encode()
+        out += f"${len(b)}\r\n".encode() + b + b"\r\n"
+    return out
+
+
+# ----------------------------------------------------------------------
+# тесты через redis-py
+# ----------------------------------------------------------------------
+def test_functional():
+    print("\n[redis-py functional]")
+    r = redis.Redis(host=HOST, port=PORT, decode_responses=True,protocol=2)
+
+    # PING
+    check("PING", r.ping(), True)
+
+    # SET / GET
+    check("SET returns OK", r.set("k", "v"), True)
+    check("GET existing", r.get("k"), "v")
+    check("GET missing", r.get("nope"), None)
+
+    # ECHO
+    check("ECHO", r.echo("hey"), "hey")
+
+    # перезапись
+    r.set("k", "v2")
+    check("overwrite", r.get("k"), "v2")
+
+    # пустая строка vs nil — раздельны
+    r.set("empty", "")
+    check("empty string is not nil", r.get("empty"), "")
+    check("missing is nil", r.get("absent"), None)
+
+    # регистронезависимость команды, регистрозависимость ключа
+    check("case-insensitive cmd", r.execute_command("sEt", "Case", "1"), True)
+    check("key is case-sensitive", r.get("case"), None)
+    check("key exact case", r.get("Case"), "1")
+
+    # RPUSH возвращает длину, накапливает
+    r.delete("mylist") if False else None  # DEL ещё не реализован — используем новый ключ
+    check("RPUSH new", r.rpush("list_a", "a", "b", "c"), 3)
+    check("RPUSH append", r.rpush("list_a", "d"), 4)
+
+    # LPUSH: порядок обратный (каждый элемент в голову)
+    check("LPUSH order", r.lpush("llist", "a", "b", "c"), 3)
+    check("LPUSH result order", r.lrange("llist", 0, -1), ["c", "b", "a"])
+
+    # LPUSH к существующему: новые перед старыми
+    check("LPUSH prepend", r.lpush("llist", "x"), 4)
+    check("LPUSH prepend order", r.lrange("llist", 0, -1), ["x", "c", "b", "a"])
+
+    #LLEN
+
+    # LLEN
+    check("LLEN for existing list", r.llen("llist"), 4)
+    check("LLEN for non-existing list", r.llen("non-existing-list"), 0)
+
+    r.set("str_for_llen", "x")          
+    try:
+        r.llen("str_for_llen")
+        check_true("LLEN on string -> WRONGTYPE", False)
+    except redis.ResponseError as e:
+        check_true("LLEN on string -> WRONGTYPE", "WRONGTYPE" in str(e))
+
+    # смешанный RPUSH + LPUSH
+    r.rpush("mix", "m")        # [m]
+    r.lpush("mix", "l")        # [l, m]
+    r.rpush("mix", "r")        # [l, m, r]
+    check("mixed push order", r.lrange("mix", 0, -1), ["l", "m", "r"])
+
+    # WRONGTYPE на строке
+    r.set("str_lp", "x")
+    try:
+        r.lpush("str_lp", "a")
+        check_true("LPUSH on string -> WRONGTYPE", False)
+    except redis.ResponseError as e:
+        check_true("LPUSH on string -> WRONGTYPE", "WRONGTYPE" in str(e))
+
+    # арность: LPUSH без элементов
+    try:
+        r.execute_command("LPUSH", "nokey")
+        check_true("LPUSH no elements -> error", False)
+    except redis.ResponseError:
+        check_true("LPUSH no elements -> error", True)
+
+    # WRONGTYPE: GET по списку
+    try:
+        r.get("list_a")
+        check_true("GET on list raises WRONGTYPE", False)
+    except redis.ResponseError as e:
+        check_true("GET on list raises WRONGTYPE", "WRONGTYPE" in str(e))
+
+    # WRONGTYPE: RPUSH по строке
+    r.set("str_key", "x")
+    try:
+        r.rpush("str_key", "a")
+        check_true("RPUSH on string raises WRONGTYPE", False)
+    except redis.ResponseError as e:
+        check_true("RPUSH on string raises WRONGTYPE", "WRONGTYPE" in str(e))
+
+    # в test_functional, после RPUSH-блока
+    check("LRANGE full", r.lrange("list_a", 0, -1), ["a", "b", "c", "d"])
+    check("LRANGE subrange", r.lrange("list_a", 1, 2), ["b", "c"])
+    check("LRANGE negative", r.lrange("list_a", -2, -1), ["c", "d"])
+    check("LRANGE out of range", r.lrange("list_a", 10, 20), [])
+    check("LRANGE missing key", r.lrange("no_such_list", 0, -1), [])
+    check("LRANGE start>stop", r.lrange("list_a", 3, 1), [])
+
+    # WRONGTYPE на строке
+    r.set("str_lr", "x")
+    try:
+        r.lrange("str_lr", 0, -1)
+        check_true("LRANGE on string -> WRONGTYPE", False)
+    except redis.ResponseError as e:
+        check_true("LRANGE on string -> WRONGTYPE", "WRONGTYPE" in str(e))
+
+    # ошибки опций SET
+    for label, args in [
+        ("SET EX 0", ("SET", "x", "y", "EX", "0")),
+        ("SET EX+PX", ("SET", "x", "y", "EX", "5", "PX", "5")),
+        ("SET EX abc", ("SET", "x", "y", "EX", "abc")),
+        ("SET EX (no value)", ("SET", "x", "y", "EX")),
+        ("SET unknown flag", ("SET", "x", "y", "FOO")),
+    ]:
+        try:
+            r.execute_command(*args)
+            check_true(f"{label} -> error", False)
+        except redis.ResponseError:
+            check_true(f"{label} -> error", True)
+
+    
+
+
+def test_ttl():
+    print("\n[redis-py TTL]")
+    r = redis.Redis(host=HOST, port=PORT, decode_responses=True,protocol=2)
+
+    # PX: короткий TTL, до и после истечения
+    r.execute_command("SET", "ttlkey", "x", "PX", "150")
+    check("TTL before expiry", r.get("ttlkey"), "x")
+    time.sleep(0.25)
+    check("TTL after expiry", r.get("ttlkey"), None)
+
+    # без TTL — живёт
+    r.set("persist", "x")
+    time.sleep(0.25)
+    check("no TTL persists", r.get("persist"), "x")
+
+
+# ----------------------------------------------------------------------
+# тесты через сырой сокет
+# ----------------------------------------------------------------------
+def test_raw_protocol():
+    print("\n[raw socket protocol]")
+
+    # точные байты ответов
+    c = conn()
+    c.sendall(resp_cmd("PING"))
+    check("raw PING bytes", recv_exact(c, len(b"+PONG\r\n")), b"+PONG\r\n")
+
+    c.sendall(resp_cmd("GET", "missing_xyz"))
+    check("raw nil bytes", recv_exact(c, len(b"$-1\r\n")), b"$-1\r\n")
+
+    c.sendall(resp_cmd("SET", "e", ""))
+    recv_exact(c, len(b"+OK\r\n"))
+    c.sendall(resp_cmd("GET", "e"))
+    check("raw empty-string bytes", recv_exact(c, len(b"$0\r\n\r\n")), b"$0\r\n\r\n")
+    c.close()
+
+    # пайплайнинг: две команды в одном пакете -> два ответа
+    c = conn()
+    c.sendall(resp_cmd("PING") + resp_cmd("PING"))
+    check("pipeline two replies", recv_exact(c, len(b"+PONG\r\n+PONG\r\n")), b"+PONG\r\n+PONG\r\n")
+    c.close()
+
+    # фрагментация: фрейм приходит двумя кусками с паузой
+    c = conn()
+    c.sendall(b"*2\r\n$4\r\nECHO\r\n$5\r\nhel")  # оборвали посреди bulk
+    time.sleep(0.3)
+    c.sendall(b"lo\r\n")                          # дослали хвост
+    check("fragmented frame", recv_exact(c, len(b"$5\r\nhello\r\n")), b"$5\r\nhello\r\n")
+    c.close()
+
+    # битый протокол: неизвестный префикс -> ошибка (начинается с '-')
+    c = conn()
+    c.sendall(b"XYZ\r\n")
+    resp = recv_exact(c, 64)
+    check_true("unknown prefix -> error reply", resp.startswith(b"-"))
+    c.close()
+
+    # len=2, тело "hi", дальше "XX" вместо \r\n
+    c = conn()
+    c.sendall(b"*1\r\n$2\r\nhiXX")
+    resp = recv_exact(c, 64)
+    check_true("bad bulk length -> error reply", resp.startswith(b"-"))
+    c.close()
+
+
+def test_shared_store():
+    print("\n[raw socket shared store]")
+    # два РАЗНЫХ соединения: запись в одном видна в другом
+    a = redis.Redis(host=HOST, port=PORT, decode_responses=True,protocol=2)
+    b = redis.Redis(host=HOST, port=PORT, decode_responses=True,protocol=2)
+    a.set("shared", "yes")
+    check("store shared across connections", b.get("shared"), "yes")
+
+
+# ----------------------------------------------------------------------
+def main():
+    binary = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "target", "debug", "my-little-redis"
+    )
+    if not os.path.exists(binary):
+        print(f"binary not found: {binary}")
+        print("build it first:  cargo build")
+        sys.exit(2)
+
+    print(f"starting server: {binary}")
+    server = start_server(binary)
+    try:
+        test_functional()
+        test_ttl()
+        test_raw_protocol()
+        test_shared_store()
+    finally:
+        server.terminate()
+        server.wait()
+
+    print(f"\n{passed} passed, {failed} failed")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,893 @@
+use std::{
+    collections::HashMap,
+    fmt::Display,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+    vec,
+};
+
+const MAX_BUFFER: usize = 512 * 1024 * 1024;
+const MAX_ARRAY_LEN: usize = 1024 * 1024;
+
+
+// Contract : redis-cli sends only Array of Bulk Strings
+struct CLIRequest {
+    command: String,
+    args: Option<Vec<RespValue>>,
+}
+
+enum RespValue {
+    SimpleString(String),
+    BulkString(Option<String>),
+    Error(String),
+    Integer(i64),
+    Array(Option<Vec<RespValue>>),
+}
+
+#[derive(Debug)]
+enum ParseError {
+    Incomplete,
+    Protocol(String),
+    InvalidLength(String),
+    Utf8,
+    UnknownType(u8),
+}
+
+impl Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ParseError::Incomplete => {
+                write!(f, "Error : Incomplete command input")
+            }
+            ParseError::Protocol(value) => {
+                write!(f, "Error : Violation of RESP2 Contract - {}", value)
+            }
+            ParseError::UnknownType(value) => {
+                write!(f, "Error : Unknwown data type - {}", *value as char)
+            }
+            ParseError::Utf8 => {
+                write!(f, "Error : Failed to parse request to Utf8")
+            }
+            ParseError::InvalidLength(value) => {
+                write!(f, "Error : Invalid length of data type - {value}")
+            }
+        }
+    }
+}
+
+impl RespValue {
+     fn wrongtype() -> RespValue {
+        RespValue::Error("WRONGTYPE Operation against a key holding the wrong kind of value".into())
+    }
+
+    fn wrong_args() -> RespValue {
+        RespValue::Error("No arguments found".into())
+    }
+
+    fn syntax() -> RespValue {
+        RespValue::Error("syntax error".into())
+    }
+}
+
+impl std::fmt::Display for RespValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RespValue::SimpleString(value) => {
+                write!(f, "+{}\r\n", value)
+            }
+            RespValue::BulkString(s) => match s {
+                None => write!(f, "$-1\r\n"),
+                Some(value) => write!(f, "${}\r\n{}\r\n", value.len(), value),
+            },
+            RespValue::Error(value) => {
+                write!(f, "-{}\r\n", value)
+            }
+            RespValue::Integer(value) => {
+                write!(f, ":{}\r\n", value)
+            }
+            RespValue::Array(value) => match value {
+                None => write!(f, "*-1\r\n"),
+                Some(value) => {
+                    write!(f, "*{}\r\n", value.len())?;
+                    for elem in value {
+                        elem.fmt(f)?;
+                    }
+                    Ok(())
+                }
+            },
+        }
+    }
+}
+
+struct Parser {
+    pos: usize,
+}
+
+impl Parser {
+    pub fn new() -> Self {
+        Self { pos: 0 }
+    }
+
+    pub fn parse_value(&mut self, buf: &[u8]) -> Result<RespValue, ParseError> {
+        let value_type = *buf.get(self.pos).ok_or(ParseError::Incomplete)?;
+        match value_type {
+            b'*' => {
+                self.pos += 1;
+                let prefix = self.read_line(buf)?;
+                let len: i64 = prefix.parse().or(Err(ParseError::InvalidLength(format!(
+                    "Invalid length of array - {prefix}"
+                ))))?;
+
+                if len == -1 {
+                    return Ok(RespValue::Array(None));
+                }
+
+                if len > MAX_ARRAY_LEN as i64 {
+                    return Err(ParseError::Protocol(format!("array too long - {len}")));
+                }
+
+                let mut result = Vec::with_capacity(len as usize);
+                for _ in 0..len as usize {
+                    result.push(self.parse_value(buf)?);
+                }
+
+                Ok(RespValue::Array(Some(result)))
+            }
+
+            b':' => {
+                self.pos += 1;
+                let prefix = self.read_line(buf)?;
+                let integer: i64 = prefix.parse().or(Err(ParseError::Protocol(format!(
+                    "Invalid integer input - {prefix}"
+                ))))?;
+
+                Ok(RespValue::Integer(integer))
+            }
+
+            b'+' => {
+                self.pos += 1;
+                let prefix = self.read_line(buf)?;
+
+                Ok(RespValue::SimpleString(prefix))
+            }
+
+            b'$' => {
+                self.pos += 1;
+                let prefix = self.read_line(buf)?;
+                let len: i64 = prefix.parse().or(Err(ParseError::InvalidLength(format!(
+                    "Invalid length of array - {prefix}"
+                ))))?;
+
+                if len == -1 {
+                    return Ok(RespValue::BulkString(None));
+                }
+
+                let string = self.read_n_bytes(len as usize, buf)?;
+
+                Ok(RespValue::BulkString(Some(string)))
+            }
+
+            b'-' => {
+                self.pos += 1;
+                Ok(RespValue::Error(self.read_line(buf)?))
+            }
+
+            byte => Err(ParseError::UnknownType(byte)),
+        }
+    }
+
+    fn read_line(&mut self, buf: &[u8]) -> Result<String, ParseError> {
+        let mut cursor = self.pos;
+        while cursor + 1 < buf.len() && !(buf[cursor] == b'\r' && buf[cursor + 1] == b'\n') {
+            cursor += 1;
+        }
+
+        if cursor + 1 >= buf.len() {
+            return Err(ParseError::Incomplete);
+        }
+
+        let result = std::str::from_utf8(&buf[self.pos..cursor]).or(Err(ParseError::Utf8))?;
+        self.pos = cursor + 2;
+
+        Ok(String::from(result))
+    }
+
+    fn read_n_bytes(&mut self, n: usize, buf: &[u8]) -> Result<String, ParseError> {
+        let available = buf.len() - self.pos;
+
+        if available < n {
+            return Err(ParseError::Incomplete);
+        }
+
+        if self.pos + n + 1 >= buf.len()
+            || !(buf[self.pos + n] == b'\r' && buf[self.pos + n + 1] == b'\n')
+        {
+            return Err(ParseError::Protocol("Missing CRLF after bulk body".into()));
+        }
+
+        let result = std::str::from_utf8(&buf[self.pos..self.pos + n]).or(Err(ParseError::Utf8))?;
+        self.pos += n + 2;
+        Ok(String::from(result))
+    }
+}
+
+fn parse_resp_command(command: RespValue) -> Result<CLIRequest, String> {
+    let values = match command {
+        RespValue::Array(Some(a)) => a,
+        RespValue::Array(None) => return Err(String::from("No command found")),
+        other => {
+            return Err(format!(
+                "Incorrect command input type. Expected Array. Found - {}",
+                other
+            ));
+        }
+    };
+
+    let mut iter = values.into_iter();
+    let command = match iter.next() {
+        Some(RespValue::BulkString(Some(s))) | Some(RespValue::SimpleString(s)) => s,
+        Some(RespValue::BulkString(None)) => {
+            return Err(String::from("Encountered empty BulkString as a command"));
+        }
+        Some(other) => {
+            return Err(format!(
+                "Incorrect command type. Expected BulkString or SimpleString. Found - {other}"
+            ));
+        }
+        None => return Err(String::from("No command found")),
+    };
+
+    let command = command.to_ascii_uppercase();
+
+    let args = iter.collect::<Vec<RespValue>>();
+    let args: Option<Vec<RespValue>> = match args.is_empty() {
+        true => None,
+        false => Some(args),
+    };
+
+    Ok(CLIRequest { command, args })
+}
+
+enum Value {
+    Str(String),
+    List(Vec<String>),
+}
+
+struct Entry {
+    value: Value,
+    expires_at: Option<Instant>,
+}
+
+struct Redis {
+    values: HashMap<String, Entry>,
+}
+
+impl Redis {
+    fn get_live(&mut self, list_name: &str) -> Option<&Entry> {
+        let expired = self
+            .values
+            .get(list_name)
+            .and_then(|e| e.expires_at)
+            .is_some_and(|d| Instant::now() >= d);
+        if expired {
+            self.values.remove(list_name);
+            return None;
+        }
+        self.values.get(list_name)
+    }
+
+    fn get_live_mut(&mut self, list_name: &str) -> Option<&mut Entry> {
+        let expired = self
+            .values
+            .get(list_name)
+            .and_then(|e| e.expires_at)
+            .is_some_and(|d| Instant::now() >= d);
+        if expired {
+            self.values.remove(list_name);
+            return None;
+        }
+        self.values.get_mut(list_name)
+    }
+
+    fn process_request(&mut self, request: CLIRequest) -> RespValue {
+        match request.command.as_str() {
+            "PING" => match request.args {
+                None => RespValue::SimpleString(String::from("PONG")),
+                Some(args) => {
+                    if args.len() != 1 {
+                        return RespValue::Error(format!(
+                            "Wrong number of arguments. Expected 1. Found - {}",
+                            args.len()
+                        ));
+                    }
+
+                    match args.into_iter().next() {
+                        None => {
+                            RespValue::Error(String::from("Empty BulkString found as argument"))
+                        }
+                        Some(RespValue::BulkString(s)) => RespValue::BulkString(s),
+                        _ => RespValue::Error(String::from(
+                            "Incorrect argument type. Only BulkStrings are accepted",
+                        )),
+                    }
+                }
+            },
+
+            "ECHO" => match request.args {
+                None => RespValue::wrong_args(),
+                Some(args) => {
+                    if args.len() != 1 {
+                        return RespValue::Error(format!(
+                            "Wrong number of arguments. Expected 1. Found - {}",
+                            args.len()
+                        ));
+                    }
+                    match args.into_iter().next() {
+                        None => RespValue::Error(String::from("No argument provided")),
+                        Some(RespValue::BulkString(s)) => RespValue::BulkString(s),
+                        _ => RespValue::Error(String::from(
+                            "Incorrect argument type. Only BulkStrings are accepted",
+                        )),
+                    }
+                }
+            },
+
+            "SET" => match request.args {
+                None => RespValue::wrong_args(),
+                Some(args) => {
+                    let mut args = args.into_iter();
+                    let key = args.next();
+                    let value = args.next();
+
+                    let (key, value) = match (key, value) {
+                        (Some(k), Some(v)) => (k, v),
+                        (None, Some(_)) => {
+                            return RespValue::Error(String::from("No key found"));
+                        }
+                        (Some(_), None) => {
+                            return RespValue::Error(String::from("No value found"));
+                        }
+                        (None, None) => {
+                            return RespValue::Error(String::from("Both key and value not found"));
+                        }
+                    };
+
+                    let (key, value) = match (key, value) {
+                        (RespValue::BulkString(Some(k)), RespValue::BulkString(Some(v))) => {
+                            (k, v)
+                            // self.values.insert(k, v);
+                            // return RespValue::SimpleString(String::from("OK"));
+                        }
+                        (RespValue::BulkString(_), RespValue::BulkString(_)) => {
+                            return RespValue::Error(String::from(
+                                "Found null BulkString as key or value",
+                            ));
+                        }
+                        _ => {
+                            return RespValue::Error(String::from("Incorrect key or value type"));
+                        }
+                    };
+
+                    let mut expires_at: Option<Instant> = None;
+
+                    while let Some(arg) = args.next() {
+                        let opt = match arg {
+                            RespValue::BulkString(Some(s)) => s.to_ascii_uppercase(),
+                            _ => return RespValue::syntax(),
+                        };
+
+                        match opt.as_str() {
+                            "EX" | "PX" => {
+                                if expires_at.is_some() {
+                                    return RespValue::syntax();
+                                }
+
+                                let duration: u64 = match args.next() {
+                                    Some(RespValue::BulkString(Some(s))) => match s.parse() {
+                                        Ok(0) | Err(_) => {
+                                            return RespValue::Error(
+                                                "invalid duration time".into(),
+                                            );
+                                        }
+                                        Ok(n) => n,
+                                    },
+                                    _ => return RespValue::syntax(),
+                                };
+
+                                expires_at = match opt.as_str() {
+                                    "EX" => Some(Instant::now() + Duration::from_secs(duration)),
+                                    "PX" => Some(Instant::now() + Duration::from_millis(duration)),
+                                    _ => unreachable!(),
+                                };
+                            }
+
+                            _ => {
+                                return RespValue::Error("Unsupported flag".into());
+                            }
+                        }
+                    }
+                    self.values.insert(
+                        key,
+                        Entry {
+                            value: Value::Str(value),
+                            expires_at,
+                        },
+                    );
+                    RespValue::SimpleString("OK".into())
+                }
+            },
+
+            "GET" => match request.args {
+                None => RespValue::wrong_args(),
+                Some(args) => {
+                    let mut args = args.into_iter();
+                    let key = args.next();
+
+                    match key {
+                        None => RespValue::Error(String::from("No key found")),
+                        Some(RespValue::BulkString(Some(k))) => match self.get_live(&k) {
+                            None => RespValue::BulkString(None),
+                            Some(entry) => {
+                                let value = match &entry.value {
+                                    Value::Str(value) => value,
+                                    Value::List(_) => return RespValue::Error("WRONGTYPE Operation against a key holding the wrong kind of value".into())
+                                };
+
+                                RespValue::BulkString(Some(value.clone()))
+                            }
+                        },
+                        _ => RespValue::Error(String::from("Incorrect key type")),
+                    }
+                }
+            },
+            "RPUSH" => match request.args {
+                None => RespValue::wrong_args(),
+                Some(args) => {
+                    let mut args = args.into_iter();
+                    let list_name = match args.next() {
+                            None => return RespValue::Error("No list name found".into()),
+                            Some(RespValue::BulkString(Some(s))) | Some(RespValue::SimpleString(s)) => s,
+                            _ => return RespValue::Error("Incorrect list name type. Expected non-null BulkString or SimpleString".into()),
+                        };
+                    let mut new_elems = Vec::new();
+                    for elem in args {
+                        match elem {
+                            RespValue::BulkString(Some(s)) | RespValue::SimpleString(s) => {
+                                new_elems.push(s)
+                            }
+                            RespValue::BulkString(None) => {
+                                return RespValue::syntax();
+                            }
+                            _ => {
+                                return RespValue::syntax();
+                            }
+                        }
+                    }
+
+                    if new_elems.is_empty() {
+                        return RespValue::Error(
+                            "ERR wrong number of arguments for 'rpush' command".into(),
+                        );
+                    }
+
+                    match self.get_live_mut(&list_name) {
+                        None => {
+                            let new_elems_len = new_elems.len() as i64;
+                            self.values.insert(
+                                list_name,
+                                Entry {
+                                    value: Value::List(new_elems),
+                                    expires_at: None,
+                                },
+                            );
+
+                            RespValue::Integer(new_elems_len)
+                        }
+                        Some(Entry {
+                            value: Value::Str(_),
+                            expires_at: _,
+                        }) => RespValue::wrongtype(),
+
+                        Some(Entry {
+                            value: Value::List(list),
+                            expires_at: _,
+                        }) => {
+                            list.append(&mut new_elems);
+                            RespValue::Integer(list.len() as i64)
+                        }
+                    }
+                }
+            },
+
+            "LPUSH" => match request.args {
+                None => RespValue::wrong_args(),
+                Some(args) => {
+                    let mut args = args.into_iter();
+                    let list_name = match args.next() {
+                            None => return RespValue::Error("No list name found".into()),
+                            Some(RespValue::BulkString(Some(s))) | Some(RespValue::SimpleString(s)) => s,
+                            _ => return RespValue::Error("Incorrect list name type. Expected non-null BulkString or SimpleString".into()),
+                        };
+
+                    let mut new_elems: Vec<String> = Vec::new();
+
+                    for elem in args {
+                        match elem {
+                            RespValue::BulkString(Some(value)) | RespValue::SimpleString(value) => {
+                                new_elems.push(value);
+                            }
+                            RespValue::BulkString(None) => {
+                                return RespValue::syntax();
+                            }
+                            _ => {
+                                return RespValue::syntax();
+                            }
+                        }
+                    }
+
+                    if new_elems.is_empty() {
+                        return RespValue::Error(
+                            "ERR wrong number of arguments for 'lpush' command".into(),
+                        );
+                    }
+
+                    let len = new_elems.len() as i64;
+                    new_elems.reverse();
+
+                    match self.get_live_mut(&list_name) {
+                        None => {
+                            self.values.insert(
+                                list_name,
+                                Entry {
+                                    value: Value::List(new_elems),
+                                    expires_at: None,
+                                },
+                            );
+                            RespValue::Integer(len)
+                        }
+                        Some(Entry {
+                            value: Value::Str(_),
+                            expires_at: _,
+                        }) => RespValue::wrongtype(),
+
+                        Some(Entry {
+                            value: Value::List(list),
+                            expires_at: _,
+                        }) => {
+                            list.splice(0..0, new_elems);
+                            RespValue::Integer(list.len() as i64)
+                        }
+                    }
+                }
+            },
+
+            "LLEN" => match request.args {
+                None => RespValue::wrong_args(),
+                Some(args) => {
+                    let mut args = args.into_iter();
+                    let list_name = match args.next() {
+                            None => return RespValue::Error("No list name found".into()),
+                            Some(RespValue::BulkString(Some(s))) | Some(RespValue::SimpleString(s)) => s,
+                            _ => return RespValue::Error("Incorrect list name value type. Expected non-null BulkString or SimpleString".into())
+                        };
+
+                    if args.next().is_some() {
+                        return RespValue::syntax();
+                    }
+
+                    match self.get_live(&list_name) {
+                        None => RespValue::Integer(0),
+                        Some(Entry {
+                            value: Value::List(list),
+                            expires_at: _,
+                        }) => RespValue::Integer(list.len() as i64),
+                        _ => RespValue::wrongtype(),
+                    }
+                }
+            },
+
+            "CLIENT" => RespValue::SimpleString("OK".into()),
+            "COMMAND" => RespValue::Array(Some(vec![])),
+            "HELLO" => {
+                // RESP2: map как flat-массив [key, value, key, value, ...]
+                RespValue::Array(Some(vec![
+                    RespValue::BulkString(Some("server".into())),
+                    RespValue::BulkString(Some("redis".into())),
+                    RespValue::BulkString(Some("version".into())),
+                    RespValue::BulkString(Some("7.0.0".into())),
+                    RespValue::BulkString(Some("proto".into())),
+                    RespValue::Integer(2),
+                    RespValue::BulkString(Some("mode".into())),
+                    RespValue::BulkString(Some("standalone".into())),
+                    RespValue::BulkString(Some("role".into())),
+                    RespValue::BulkString(Some("master".into())),
+                ]))
+            },
+
+            "LPOP" => {
+                match request.args {
+                    None => RespValue::wrong_args(),
+                    Some(args) => {
+                        let mut args = args.into_iter();
+                        let list_name = match args.next() {
+                            None => return RespValue::Error("No list name found".into()),
+                            Some(RespValue::BulkString(Some(s))) | Some(RespValue::SimpleString(s)) => s,
+                            _ => return RespValue::Error("Incorrect list name value type. Expected non-null BulkString or SimpleString".into())
+                        };
+
+                        let count : Option<usize> = match args.next() {
+                            None => None,
+                            Some(RespValue::BulkString(Some(s))) | Some(RespValue::SimpleString(s)) => {
+                                match s.parse() {
+                                    Ok(val) => Some(val),
+                                    Err(_) => return RespValue::Error("Failed to parse count to usize. Count must be a positive integer".into())
+
+                                }
+                            },
+                            _ => return RespValue::Error("Incorrect count value type. Expected non-null BulkString or SimpleString".into()) 
+                        };
+
+                        let mut now_empty = false;
+
+                        let popped = match self.get_live_mut(&list_name) {
+                            None => {
+                                if count.is_some() {
+                                    return RespValue::Array(None)
+                                }
+                                return RespValue::BulkString(None)
+                            },
+
+                            Some(Entry { value: Value::Str(_) , expires_at: _ }) => {
+                                return RespValue::wrongtype()
+                            },
+
+                            Some(Entry{value: Value::List(list), expires_at:_}) => {
+                                let count = count.unwrap_or(1).min(list.len());
+                                let popped : Vec<RespValue> = list.drain(0..count).map(|elem| RespValue::BulkString(Some(elem))).collect();
+                                if list.is_empty() {
+                                    now_empty = true;
+                                }
+                                popped
+                            }
+                        };
+
+                        if now_empty {
+                            self.values.remove(&list_name);
+                        }
+
+                        RespValue::Array(Some(popped))
+                    }
+                }
+            },
+
+            "LRANGE" => {
+                let mut args = match request.args {
+                    None => return RespValue::Error("No arguments for LRANGE found".into()),
+                    Some(args) => args.into_iter(),
+                };
+
+                let (list_name, start, stop) = match (args.next(), args.next(), args.next()) {
+                    (Some(RespValue::BulkString(Some(list_name))), Some(RespValue::BulkString(Some(start))), Some(RespValue::BulkString(Some(stop)))) => (list_name, start, stop),
+                    (None, _ , _) => return RespValue::Error("syntax error : no arguments found".into()),
+                    (_, None, _) => return RespValue::Error("syntax error : missing start and stop arguments".into()),
+                    (_, _ , None) => return RespValue::Error("syntax error :  missing stop value".into()),
+                    _ => return RespValue::Error("syntax error : Incorrect argument type. Only non-null BulkStrings are accepted".into())
+
+                };
+
+                if args.next().is_some() {
+                    return RespValue::Error(
+                        "syntax error : found more than three arguments".into(),
+                    );
+                }
+                let (start, stop) =
+                    match (start.parse::<i64>(), stop.parse::<i64>()) {
+                        (Ok(start), Ok(stop)) => (start, stop),
+                        _ => return RespValue::Error(
+                            "start or stop argument cannot be parsed to valid list index number"
+                                .into(),
+                        ),
+                    };
+                match self.get_live(&list_name) {
+                    None => RespValue::Array(Some(vec![])),
+                    Some(Entry {
+                        value: Value::List(list),
+                        expires_at: _,
+                    }) => {
+                        let len = list.len() as i64;
+                        let start = if start < 0 {
+                            (start + len).max(0)
+                        } else {
+                            start
+                        };
+                        let stop = if stop < 0 { stop + len } else { stop };
+                        if start >= len || start > stop || stop < 0 {
+                            return RespValue::Array(Some(vec![]));
+                        }
+                        let start = start as usize;
+                        let stop = (stop.min(len - 1)) as usize;
+                        RespValue::Array(Some(
+                            list[start..=stop]
+                                .iter()
+                                .map(|elem| RespValue::BulkString(Some(elem.clone())))
+                                .collect(),
+                        ))
+                    }
+                    _ => RespValue::Error(
+                        "WRONGTYPE Operation against a key holding the wrong kind of value".into(),
+                    ),
+                }
+            }
+
+            _ => RespValue::Error(String::from("Unknown command")),
+        }
+    }
+}
+
+fn handle_request(mut stream: TcpStream, store: Arc<Mutex<Redis>>) {
+    let mut buf = [0; 1024];
+    let mut acc = Vec::new();
+    loop {
+        let bytes_read = match stream.read(&mut buf) {
+            Ok(0) => {
+                println!("Connection closed");
+                break;
+            }
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!("Failed to read from client");
+                break;
+            }
+        };
+
+        println!("Bytes read : {}", bytes_read);
+
+        acc.extend_from_slice(&buf[..bytes_read]);
+        if acc.len() > MAX_BUFFER {
+            eprintln!("Buffer limit exceeded, closing connection");
+            break;
+        }
+        loop {
+            let mut parser = Parser::new();
+            let parsed_resp = match parser.parse_value(&acc) {
+                Ok(value) => {
+                    acc.drain(..parser.pos);
+                    value
+                }
+                Err(ParseError::Incomplete) => break,
+                Err(e) => {
+                    acc.clear();
+                    if stream
+                        .write_all(
+                            format!("{}", RespValue::Error(String::from("Bad Request"))).as_bytes(),
+                        )
+                        .is_err()
+                    {
+                        return;
+                    }
+                    eprintln!("{e}");
+                    break;
+                }
+            };
+            let request = match parse_resp_command(parsed_resp) {
+                Ok(value) => value,
+                Err(s) => {
+                    eprintln!("Failed to parse command - {s}");
+                    continue;
+                }
+            };
+
+            let response = {
+                let mut redis = match store.lock() {
+                    Ok(redis) => redis,
+                    Err(poisoned) => {
+                        eprintln!("Poisoned Mutex");
+                        poisoned.into_inner()
+                    }
+                };
+                redis.process_request(request)
+            };
+            if stream.write_all(format!("{response}").as_bytes()).is_err() {
+                eprintln!("Failed to write response");
+                return;
+            }
+
+            if stream.flush().is_err() {
+                eprintln!("Failed to flush response");
+                return;
+            }
+        }
+    }
+}
+
+fn main() {
+    let listener = TcpListener::bind("127.0.0.1:6379").unwrap();
+    println!("Listening for new connections...");
+
+    let store = Arc::new(Mutex::new(Redis {
+        values: HashMap::new(),
+    }));
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                println!("Accepted new connection!");
+                let store = Arc::clone(&store);
+                let _handle = thread::spawn(move || handle_request(stream, store));
+            }
+            Err(_) => continue,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_simple_string() {
+        let mut p = Parser::new();
+        let v = p.parse_value(b"+OK\r\n").unwrap();
+        assert!(matches!(v, RespValue::SimpleString(s) if s == "OK"));
+    }
+
+    #[test]
+    fn parse_incomplete_bulk() {
+        let mut p = Parser::new();
+        // тело оборвано — должен быть Incomplete
+        assert!(matches!(
+            p.parse_value(b"$5\r\nhel"),
+            Err(ParseError::Incomplete)
+        ));
+    }
+
+    #[test]
+    fn parse_bulk_with_internal_crlf() {
+        // bulk бинарно-безопасна: 7 байт "ab\r\ncd" + 1... проверь, что длина уважается
+        let mut p = Parser::new();
+        let v = p.parse_value(b"$6\r\nab\r\ncd\r\n").unwrap();
+        assert!(matches!(v, RespValue::BulkString(Some(s)) if s == "ab\r\ncd"));
+    }
+
+    #[test]
+    fn set_get_roundtrip() {
+        let mut r = Redis {
+            values: HashMap::new(),
+        };
+        let set = CLIRequest {
+            command: "SET".into(),
+            args: Some(vec![
+                RespValue::BulkString(Some("k".into())),
+                RespValue::BulkString(Some("v".into())),
+            ]),
+        };
+        assert!(matches!(r.process_request(set), RespValue::SimpleString(s) if s == "OK"));
+
+        let get = CLIRequest {
+            command: "GET".into(),
+            args: Some(vec![RespValue::BulkString(Some("k".into()))]),
+        };
+        assert!(matches!(r.process_request(get), RespValue::BulkString(Some(s)) if s == "v"));
+    }
+
+    #[test]
+    fn get_wrongtype_on_list() {
+        let mut r = Redis {
+            values: HashMap::new(),
+        };
+        r.process_request(CLIRequest {
+            command: "RPUSH".into(),
+            args: Some(vec![
+                RespValue::BulkString(Some("l".into())),
+                RespValue::BulkString(Some("a".into())),
+            ]),
+        });
+        let get = CLIRequest {
+            command: "GET".into(),
+            args: Some(vec![RespValue::BulkString(Some("l".into()))]),
+        };
+        assert!(matches!(r.process_request(get), RespValue::Error(e) if e.contains("WRONGTYPE")));
+    }
+}
