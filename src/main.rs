@@ -3,15 +3,16 @@ use std::{
     fmt::Display,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
     vec,
 };
 
+use my_little_redis::QuickList;
+
 const MAX_BUFFER: usize = 512 * 1024 * 1024;
 const MAX_ARRAY_LEN: usize = 1024 * 1024;
-
 
 // Contract : redis-cli sends only Array of Bulk Strings
 struct CLIRequest {
@@ -59,7 +60,7 @@ impl Display for ParseError {
 }
 
 impl RespValue {
-     fn wrongtype() -> RespValue {
+    fn wrongtype() -> RespValue {
         RespValue::Error("WRONGTYPE Operation against a key holding the wrong kind of value".into())
     }
 
@@ -253,7 +254,7 @@ fn parse_resp_command(command: RespValue) -> Result<CLIRequest, String> {
 
 enum Value {
     Str(String),
-    List(Vec<String>),
+    List(QuickList),
 }
 
 struct Entry {
@@ -479,7 +480,7 @@ impl Redis {
                             self.values.insert(
                                 list_name,
                                 Entry {
-                                    value: Value::List(new_elems),
+                                    value: Value::List(QuickList::from_vec(new_elems)),
                                     expires_at: None,
                                 },
                             );
@@ -495,7 +496,7 @@ impl Redis {
                             value: Value::List(list),
                             expires_at: _,
                         }) => {
-                            list.append(&mut new_elems);
+                            list.extend_back(new_elems);
                             RespValue::Integer(list.len() as i64)
                         }
                     }
@@ -535,14 +536,14 @@ impl Redis {
                     }
 
                     let len = new_elems.len() as i64;
-                    new_elems.reverse();
 
                     match self.get_live_mut(&list_name) {
                         None => {
+                            new_elems.reverse();
                             self.values.insert(
                                 list_name,
                                 Entry {
-                                    value: Value::List(new_elems),
+                                    value: Value::List(QuickList::from_vec(new_elems)),
                                     expires_at: None,
                                 },
                             );
@@ -557,7 +558,7 @@ impl Redis {
                             value: Value::List(list),
                             expires_at: _,
                         }) => {
-                            list.splice(0..0, new_elems);
+                            list.extend_front(new_elems);
                             RespValue::Integer(list.len() as i64)
                         }
                     }
@@ -605,20 +606,19 @@ impl Redis {
                     RespValue::BulkString(Some("role".into())),
                     RespValue::BulkString(Some("master".into())),
                 ]))
-            },
+            }
 
-            "LPOP" => {
-                match request.args {
-                    None => RespValue::wrong_args(),
-                    Some(args) => {
-                        let mut args = args.into_iter();
-                        let list_name = match args.next() {
+            "LPOP" => match request.args {
+                None => RespValue::wrong_args(),
+                Some(args) => {
+                    let mut args = args.into_iter();
+                    let list_name = match args.next() {
                             None => return RespValue::Error("No list name found".into()),
                             Some(RespValue::BulkString(Some(s))) | Some(RespValue::SimpleString(s)) => s,
                             _ => return RespValue::Error("Incorrect list name value type. Expected non-null BulkString or SimpleString".into())
                         };
 
-                        let count : Option<usize> = match args.next() {
+                    let count : Option<usize> = match args.next() {
                             None => None,
                             Some(RespValue::BulkString(Some(s))) | Some(RespValue::SimpleString(s)) => {
                                 match s.parse() {
@@ -630,35 +630,46 @@ impl Redis {
                             _ => return RespValue::Error("Incorrect count value type. Expected non-null BulkString or SimpleString".into()) 
                         };
 
-                        let mut now_empty = false;
+                    let mut now_empty = false;
 
-                        let popped = match self.get_live_mut(&list_name) {
-                            None => {
-                                if count.is_some() {
-                                    return RespValue::Array(None)
-                                }
-                                return RespValue::BulkString(None)
-                            },
-
-                            Some(Entry { value: Value::Str(_) , expires_at: _ }) => {
-                                return RespValue::wrongtype()
-                            },
-
-                            Some(Entry{value: Value::List(list), expires_at:_}) => {
-                                let count = count.unwrap_or(1).min(list.len());
-                                let popped : Vec<RespValue> = list.drain(0..count).map(|elem| RespValue::BulkString(Some(elem))).collect();
-                                if list.is_empty() {
-                                    now_empty = true;
-                                }
-                                popped
+                    let mut popped = match self.get_live_mut(&list_name) {
+                        None => {
+                            if count.is_some() {
+                                return RespValue::Array(None);
                             }
-                        };
-
-                        if now_empty {
-                            self.values.remove(&list_name);
+                            return RespValue::BulkString(None);
                         }
 
+                        Some(Entry {
+                            value: Value::Str(_),
+                            expires_at: _,
+                        }) => return RespValue::wrongtype(),
+
+                        Some(Entry {
+                            value: Value::List(list),
+                            expires_at: _,
+                        }) => {
+                            let count_unwrapped = count.unwrap_or(1).min(list.len());
+                            let popped: Vec<RespValue> = list
+                                .pop_front(count_unwrapped)
+                                .into_iter()
+                                .map(|elem| RespValue::BulkString(Some(elem)))
+                                .collect();
+                            if list.is_empty() {
+                                now_empty = true;
+                            }
+                            popped
+                        }
+                    };
+
+                    if now_empty {
+                        self.values.remove(&list_name);
+                    }
+
+                    if count.is_some() {
                         RespValue::Array(Some(popped))
+                    } else {
+                        popped.pop().unwrap()
                     }
                 }
             },
@@ -710,8 +721,7 @@ impl Redis {
                         let start = start as usize;
                         let stop = (stop.min(len - 1)) as usize;
                         RespValue::Array(Some(
-                            list[start..=stop]
-                                .iter()
+                            list.range(start, stop)
                                 .map(|elem| RespValue::BulkString(Some(elem.clone())))
                                 .collect(),
                         ))
@@ -725,9 +735,125 @@ impl Redis {
             _ => RespValue::Error(String::from("Unknown command")),
         }
     }
+
+    fn try_lpop_one(&mut self, key: &String) -> RespValue {
+        let result;
+        let mut now_empty = false;
+        match self.get_live_mut(key) {
+            None => result = RespValue::BulkString(None),
+            Some(Entry {
+                value: Value::Str(_),
+                expires_at: _,
+            }) => {
+                result = RespValue::Error(
+                    "WRONGTYPE Operation against a key holding the wrong kind of value".into(),
+                )
+            }
+            Some(Entry {
+                value: Value::List(list),
+                expires_at: _,
+            }) => {
+                if list.is_empty() {
+                    result = RespValue::BulkString(None);
+                    now_empty = true
+                } else {
+                    result = RespValue::BulkString(Some(list.pop_front(1).pop().unwrap()));
+                    if list.is_empty() {
+                        now_empty = true;
+                    }
+                }
+            }
+        }
+
+        if now_empty {
+            self.values.remove(key);
+        }
+
+        result
+    }
 }
 
-fn handle_request(mut stream: TcpStream, store: Arc<Mutex<Redis>>) {
+fn handle_blpop(store: &Arc<(Mutex<Redis>, Condvar)>, request: CLIRequest) -> RespValue {
+    match request.args {
+        None => return RespValue::Error("No arguments for BLPOP found".into()),
+        Some(args) => {
+            let mut args = args.into_iter();
+            let list_name = match args.next() {
+                None => return RespValue::Error("syntax error : no list name found".into()),
+                Some(RespValue::BulkString(Some(s))) | Some(RespValue::SimpleString(s)) => s,
+                _ => return RespValue::wrongtype(),
+            };
+
+            let duration = match args.next() {
+                None => return RespValue::syntax(),
+                Some(RespValue::BulkString(Some(s))) | Some(RespValue::SimpleString(s)) => {
+                    match s.parse::<f64>() {
+                        Ok(res) => res,
+                        Err(_) => return RespValue::syntax(),
+                    }
+                }
+                _ => return RespValue::wrongtype(),
+            };
+
+            if duration < 0.0 {
+                return RespValue::Error("ERR timeout is negative".into());
+            }
+
+            let deadline = if duration.eq(&0.0) {
+                None
+            } else {
+                Some(Instant::now() + Duration::from_secs_f64(duration))
+            };
+            let (lock, condvar) = &**store;
+
+            let mut redis = lock.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                match redis.try_lpop_one(&list_name) {
+                    RespValue::Error(e) => return RespValue::Error(e),
+                    RespValue::BulkString(Some(val)) => {
+                        return RespValue::Array(Some(vec![
+                            RespValue::BulkString(Some(list_name)),
+                            RespValue::BulkString(Some(val)),
+                        ]));
+                    }
+                    RespValue::BulkString(None) => match deadline {
+                        None => {
+                            redis = condvar.wait(redis).unwrap_or_else(|p| p.into_inner());
+                        }
+                        Some(d) => {
+                            let now = Instant::now();
+                            if now >= d {
+                                return RespValue::Array(None);
+                            }
+                            let (g, to) =
+                                condvar.wait_timeout(redis, d - now).unwrap_or_else(|p| {
+                                    let (g, t) = p.into_inner();
+                                    (g, t)
+                                });
+                            redis = g;
+                            if to.timed_out() {
+                                if let RespValue::BulkString(Some(val)) =
+                                    redis.try_lpop_one(&list_name)
+                                {
+                                    return RespValue::Array(Some(vec![
+                                        RespValue::BulkString(Some(list_name)),
+                                        RespValue::BulkString(Some(val)),
+                                    ]));
+                                }
+
+                                return RespValue::Array(None);
+                            }
+                        }
+                    },
+
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+}
+
+fn handle_request(mut stream: TcpStream, store: Arc<(Mutex<Redis>, Condvar)>) {
     let mut buf = [0; 1024];
     let mut acc = Vec::new();
     loop {
@@ -780,15 +906,25 @@ fn handle_request(mut stream: TcpStream, store: Arc<Mutex<Redis>>) {
                 }
             };
 
-            let response = {
-                let mut redis = match store.lock() {
+            let command = request.command.clone();
+
+            let response = if command == "BLPOP" {
+                handle_blpop(&store, request)
+            } else {
+                let (lock, condvar) = &*store;
+                let mut redis = match lock.lock() {
                     Ok(redis) => redis,
                     Err(poisoned) => {
                         eprintln!("Poisoned Mutex");
                         poisoned.into_inner()
                     }
                 };
-                redis.process_request(request)
+
+                let result = redis.process_request(request);
+                if command == "LPUSH" || command == "RPUSH" {
+                    condvar.notify_all();
+                }
+                result
             };
             if stream.write_all(format!("{response}").as_bytes()).is_err() {
                 eprintln!("Failed to write response");
@@ -807,9 +943,12 @@ fn main() {
     let listener = TcpListener::bind("127.0.0.1:6379").unwrap();
     println!("Listening for new connections...");
 
-    let store = Arc::new(Mutex::new(Redis {
-        values: HashMap::new(),
-    }));
+    let store = Arc::new((
+        Mutex::new(Redis {
+            values: HashMap::new(),
+        }),
+        Condvar::new(),
+    ));
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
