@@ -338,6 +338,137 @@ def test_type():
         check_true("TYPE extra arg -> error", True)
 
 
+def test_xadd():
+    print("\n[redis-py XADD]")
+    r = redis.Redis(host=HOST, port=PORT, decode_responses=True, protocol=2)
+
+    # явный ID возвращается как есть
+    check("XADD explicit id", r.xadd("s1", {"foo": "bar"}, id="0-1"), "0-1")
+
+    # ключ теперь имеет тип stream
+    check("XADD -> TYPE stream", r.type("s1"), "stream")
+
+    # реалистичный ID
+    check("XADD ms-seq id", r.xadd("s2", {"temperature": "36", "humidity": "95"},
+                                   id="1526919030474-0"), "1526919030474-0")
+    check("XADD s2 type stream", r.type("s2"), "stream")
+
+    # дозапись в существующий stream (те же имена полей)
+    check("XADD append", r.xadd("s1", {"foo": "baz"}, id="0-2"), "0-2")
+
+    # --- валидация ID ---
+
+    # 0-0 запрещён: должен быть строго больше 0-0
+    try:
+        r.xadd("v_zero", {"a": "b"}, id="0-0")
+        check_true("XADD 0-0 -> error", False)
+    except redis.ResponseError as e:
+        check_true("XADD 0-0 -> must be greater than 0-0",
+                   "must be greater than 0-0" in str(e))
+
+    # 0-1 — минимально допустимый на новом ключе
+    check("XADD 0-1 minimal ok", r.xadd("v_min", {"a": "b"}, id="0-1"), "0-1")
+
+    # монотонность: равный top -> ошибка
+    r.xadd("v_mono", {"a": "b"}, id="5-5")
+    try:
+        r.xadd("v_mono", {"a": "b"}, id="5-5")
+        check_true("XADD equal top -> error", False)
+    except redis.ResponseError as e:
+        check_true("XADD equal top -> smaller/equal",
+                   "equal or smaller" in str(e))
+
+    # меньший seq при том же ms -> ошибка
+    try:
+        r.xadd("v_mono", {"a": "b"}, id="5-4")
+        check_true("XADD smaller seq -> error", False)
+    except redis.ResponseError:
+        check_true("XADD smaller seq -> error", True)
+
+    # меньший ms -> ошибка
+    try:
+        r.xadd("v_mono", {"a": "b"}, id="4-9")
+        check_true("XADD smaller ms -> error", False)
+    except redis.ResponseError:
+        check_true("XADD smaller ms -> error", True)
+
+    # больший seq при том же ms -> ok
+    check("XADD greater seq ok", r.xadd("v_mono", {"a": "b"}, id="5-6"), "5-6")
+    # больший ms -> ok
+    check("XADD greater ms ok", r.xadd("v_mono", {"a": "b"}, id="6-0"), "6-0")
+
+    # битый ID (не ms-seq) -> ошибка
+    try:
+        r.xadd("v_bad", {"a": "b"}, id="notanid")
+        check_true("XADD malformed id -> error", False)
+    except redis.ResponseError:
+        check_true("XADD malformed id -> error", True)
+
+    # --- авто-генерация seq: "ms-*" ---
+
+    # первый entry с данным ms -> seq 0
+    check("XADD ms-* first -> seq 0", r.xadd("g_seq", {"a": "b"}, id="5-*"), "5-0")
+    # тот же ms -> seq инкремент
+    check("XADD ms-* same ms -> +1", r.xadd("g_seq", {"a": "b"}, id="5-*"), "5-1")
+    check("XADD ms-* same ms -> +1 again", r.xadd("g_seq", {"a": "b"}, id="5-*"), "5-2")
+    # больший ms -> seq сбрасывается в 0
+    check("XADD ms-* new ms -> seq 0", r.xadd("g_seq", {"a": "b"}, id="9-*"), "9-0")
+
+    # спецкейс ms=0: минимальный seq = 1 (т.к. 0-0 запрещён)
+    check("XADD 0-* -> 0-1", r.xadd("g_zero", {"a": "b"}, id="0-*"), "0-1")
+
+    # ms-* с ms меньше top -> ошибка
+    r.xadd("g_small", {"a": "b"}, id="5-5")
+    try:
+        r.xadd("g_small", {"a": "b"}, id="4-*")
+        check_true("XADD ms-* smaller ms -> error", False)
+    except redis.ResponseError:
+        check_true("XADD ms-* smaller ms -> error", True)
+
+    # --- полная авто-генерация: "*" ---
+
+    id1 = r.xadd("g_full", {"a": "b"})          # redis-py: id="*" по умолчанию
+    id2 = r.xadd("g_full", {"a": "b"})
+
+    def as_pair(s):
+        ms, seq = s.split("-")
+        return (int(ms), int(seq))
+
+    check_true("XADD * returns ms-seq form", "-" in id1 and "-" in id2)
+    check_true("XADD * is monotonic", as_pair(id2) > as_pair(id1))
+    check("XADD * -> TYPE stream", r.type("g_full"), "stream")
+
+    # --- арность: XADD без пар поле-значение -> ошибка ---
+    try:
+        r.execute_command("XADD", "g_nofields", "1-1")
+        check_true("XADD no fields -> error", False)
+    except redis.ResponseError:
+        check_true("XADD no fields -> error", True)
+
+    # нечётное число field-аргументов -> ошибка
+    try:
+        r.execute_command("XADD", "g_odd", "1-1", "onlyname")
+        check_true("XADD dangling field -> error", False)
+    except redis.ResponseError:
+        check_true("XADD dangling field -> error", True)
+
+    # XADD по строковому ключу -> WRONGTYPE
+    r.set("xstr", "v")
+    try:
+        r.xadd("xstr", {"a": "b"}, id="0-1")
+        check_true("XADD on string -> WRONGTYPE", False)
+    except redis.ResponseError as e:
+        check_true("XADD on string -> WRONGTYPE", "WRONGTYPE" in str(e))
+
+    # сырые байты: ответ — bulk string с ID
+    c = conn()
+    c.sendall(resp_cmd("XADD", "s_raw", "5-5", "k", "v"))
+    check("XADD raw bulk reply", recv_exact(c, len(b"$3\r\n5-5\r\n")), b"$3\r\n5-5\r\n")
+    c.sendall(resp_cmd("TYPE", "s_raw"))
+    check("TYPE raw stream reply", recv_exact(c, len(b"+stream\r\n")), b"+stream\r\n")
+    c.close()
+
+
 import threading
 
 def test_blpop():
@@ -457,6 +588,7 @@ def main():
         test_functional()
         test_ttl()
         test_type()
+        test_xadd()
         test_raw_protocol()
         test_shared_store()
         test_blpop()

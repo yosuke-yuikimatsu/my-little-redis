@@ -34,26 +34,16 @@ impl<'a> Iterator for RangeIter<'a> {
     }
 }
 
-// impl<'a> RangeIter<'a> {
-//     pub fn range(nodes : &'a VecDeque<Vec<String>>, start : usize, stop : usize) -> RangeIter<'a> {
-//         let count = stop.saturating_sub(start) + 1;
-
-//         let mut node_idx = 0;
-//         let mut offset = 0;
-
-//         while node_idx < nodes.len() && offset >= nodes[node_idx].len() {
-//             offset -= nodes[node_idx].len();
-//             node_idx += 1;
-//         }
-
-//         RangeIter { nodes, node_idx, elem_idx: offset , remaining: count }
-//     }
-// }
-
 pub struct QuickList {
     data: VecDeque<Vec<String>>,
     len: usize,
     _max_per_node: usize,
+}
+
+impl Default for QuickList {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl QuickList {
@@ -118,8 +108,8 @@ impl QuickList {
         }
 
         Self {
-            data: data,
-            len: len,
+            data,
+            len,
             _max_per_node: MAX_PER_NODE,
         }
     }

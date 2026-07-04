@@ -5,7 +5,7 @@ use std::{
     net::{TcpListener, TcpStream},
     sync::{Arc, Condvar, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     vec,
 };
 
@@ -252,9 +252,44 @@ fn parse_resp_command(command: RespValue) -> Result<CLIRequest, String> {
     Ok(CLIRequest { command, args })
 }
 
+struct StreamId {
+    ms: u64,
+    seq: u64,
+}
+
+impl PartialEq for StreamId {
+    fn eq(&self, other: &Self) -> bool {
+        self.ms == other.ms && self.seq == other.seq
+    }
+}
+
+impl PartialOrd for StreamId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Eq for StreamId {}
+
+impl Ord for StreamId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if self.ms == other.ms {
+            return self.seq.cmp(&other.seq);
+        }
+
+        self.ms.cmp(&other.ms)
+    }
+}
+
+struct StreamEntry {
+    id: StreamId,
+    fields: Vec<(String, String)>,
+}
+
 enum Value {
     Str(String),
     List(QuickList),
+    Stream(Vec<StreamEntry>),
 }
 
 struct Entry {
@@ -434,7 +469,7 @@ impl Redis {
                             Some(entry) => {
                                 let value = match &entry.value {
                                     Value::Str(value) => value,
-                                    Value::List(_) => return RespValue::Error("WRONGTYPE Operation against a key holding the wrong kind of value".into())
+                                    _ => return RespValue::Error("WRONGTYPE Operation against a key holding the wrong kind of value".into())
                                 };
 
                                 RespValue::BulkString(Some(value.clone()))
@@ -487,10 +522,6 @@ impl Redis {
 
                             RespValue::Integer(new_elems_len)
                         }
-                        Some(Entry {
-                            value: Value::Str(_),
-                            expires_at: _,
-                        }) => RespValue::wrongtype(),
 
                         Some(Entry {
                             value: Value::List(list),
@@ -499,6 +530,7 @@ impl Redis {
                             list.extend_back(new_elems);
                             RespValue::Integer(list.len() as i64)
                         }
+                        _ => RespValue::wrongtype(),
                     }
                 }
             },
@@ -549,10 +581,6 @@ impl Redis {
                             );
                             RespValue::Integer(len)
                         }
-                        Some(Entry {
-                            value: Value::Str(_),
-                            expires_at: _,
-                        }) => RespValue::wrongtype(),
 
                         Some(Entry {
                             value: Value::List(list),
@@ -561,6 +589,7 @@ impl Redis {
                             list.extend_front(new_elems);
                             RespValue::Integer(list.len() as i64)
                         }
+                        _ => RespValue::wrongtype(),
                     }
                 }
             },
@@ -591,13 +620,15 @@ impl Redis {
             },
 
             "TYPE" => match request.args {
-                None => return RespValue::Error("No arguments found for TYPE command".into()),
+                None => RespValue::Error("No arguments found for TYPE command".into()),
                 Some(args) => {
                     let mut args = args.into_iter();
                     let key = match args.next() {
                         None => return RespValue::syntax(),
-                        Some(RespValue::BulkString(Some(s))) | Some(RespValue::SimpleString(s)) => s,
-                        _ => return RespValue::wrongtype()
+                        Some(RespValue::BulkString(Some(s))) | Some(RespValue::SimpleString(s)) => {
+                            s
+                        }
+                        _ => return RespValue::wrongtype(),
                     };
 
                     if args.next().is_some() {
@@ -606,13 +637,20 @@ impl Redis {
 
                     match self.get_live(&key) {
                         None => RespValue::SimpleString("none".into()),
-                        Some(Entry { value: Value::Str(_), expires_at:_ }) => RespValue::SimpleString("string".into()),
-                        Some(Entry { value: Value::List(_), expires_at:_ }) => RespValue::SimpleString("list".into())
+                        Some(Entry {
+                            value: Value::Str(_),
+                            expires_at: _,
+                        }) => RespValue::SimpleString("string".into()),
+                        Some(Entry {
+                            value: Value::List(_),
+                            expires_at: _,
+                        }) => RespValue::SimpleString("list".into()),
+                        Some(Entry {
+                            value: Value::Stream(_),
+                            expires_at: _,
+                        }) => RespValue::SimpleString("stream".into()),
                     }
-
                 }
-
-                
             },
 
             "CLIENT" => RespValue::SimpleString("OK".into()),
@@ -666,11 +704,6 @@ impl Redis {
                         }
 
                         Some(Entry {
-                            value: Value::Str(_),
-                            expires_at: _,
-                        }) => return RespValue::wrongtype(),
-
-                        Some(Entry {
                             value: Value::List(list),
                             expires_at: _,
                         }) => {
@@ -685,6 +718,8 @@ impl Redis {
                             }
                             popped
                         }
+
+                        _ => return RespValue::wrongtype(),
                     };
 
                     if now_empty {
@@ -757,7 +792,153 @@ impl Redis {
                 }
             }
 
+            "XADD" => match request.args {
+                None => RespValue::Error("No arguments for XADD command found".into()),
+                Some(args) => {
+                    if args.is_empty() || !args.len().is_multiple_of(2) {
+                        return RespValue::Error(
+                            "ERR wrong number of arguments for XADD command".into(),
+                        );
+                    }
+                    let mut args = args.into_iter();
+                    let (key, id) = match (args.next(), args.next()) {
+                        (None, _) | (_, None) => return RespValue::syntax(),
+                        (
+                            Some(RespValue::BulkString(Some(key))),
+                            Some(RespValue::BulkString(Some(id))),
+                        ) => (key, id),
+                        _ => return RespValue::wrongtype(),
+                    };
+
+                    let mut fields: Vec<(String, String)> = Vec::new();
+                    while let (
+                        Some(RespValue::BulkString(Some(name))),
+                        Some(RespValue::BulkString(Some(val))),
+                    ) = (args.next(), args.next())
+                    {
+                        fields.push((name, val));
+                    }
+                    if args.next().is_some() || fields.is_empty() {
+                        return RespValue::syntax();
+                    }
+
+                    let true_id: String;
+
+                    match self.get_live_mut(&key) {
+                        None => {
+                            let stream_id = match Redis::form_stream_id(&id, None) {
+                                Err(e) => return e,
+                                Ok(val) => val,
+                            };
+                            true_id = format!("{}-{}", stream_id.ms, stream_id.seq);
+                            let stream_entry = StreamEntry {
+                                fields,
+                                id: stream_id,
+                            };
+                            if stream_entry.id <= (StreamId { ms: 0, seq: 0 }) {
+                                return RespValue::Error(
+                                    "ERR The ID specified in XADD must be greater than 0-0".into(),
+                                );
+                            }
+
+                            self.values.insert(
+                                key,
+                                Entry {
+                                    value: Value::Stream(vec![stream_entry]),
+                                    expires_at: None,
+                                },
+                            );
+                        }
+                        Some(Entry {
+                            value: Value::Stream(st),
+                            expires_at: _,
+                        }) => {
+                            let last_val = st.last().unwrap();
+                            let stream_id = match Redis::form_stream_id(&id, Some(last_val)) {
+                                Err(e) => return e,
+                                Ok(val) => val,
+                            };
+                            true_id = format!("{}-{}", stream_id.ms, stream_id.seq);
+                            let stream_entry = StreamEntry {
+                                fields,
+                                id: stream_id,
+                            };
+                            if stream_entry.id <= st.last().unwrap().id {
+                                return RespValue::Error("ERR The ID specified in XADD is equal or smaller than the target stream top item".into());
+                            }
+                            st.push(stream_entry);
+                        }
+
+                        _ => return RespValue::wrongtype(),
+                    }
+
+                    RespValue::BulkString(Some(true_id))
+                }
+            },
+
             _ => RespValue::Error(String::from("Unknown command")),
+        }
+    }
+
+    fn form_stream_id(id: &str, last_val: Option<&StreamEntry>) -> Result<StreamId, RespValue> {
+        match id.split_once('-') {
+            None if id == "*" => {
+                let ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("UNIX_EPOCH is not working")
+                    .as_millis() as u64;
+
+                match last_val {
+                    None => {
+                        if ms == 0 {
+                            Ok(StreamId { ms, seq: 1 })
+                        } else {
+                            Ok(StreamId { ms, seq: 1 })
+                        }
+                    }
+                    Some(last_val) => {
+                        if ms == last_val.id.ms {
+                            Ok(StreamId {
+                                ms,
+                                seq: last_val.id.seq + 1,
+                            })
+                        } else {
+                            Ok(StreamId { ms, seq: 0 })
+                        }
+                    }
+                }
+            }
+
+            Some((ms, "*")) => {
+                let ms = match ms.parse::<u64>() {
+                    Ok(ms) => ms,
+                    Err(_) => return Err(RespValue::syntax()),
+                };
+                match last_val {
+                    None => {
+                        if ms == 0 {
+                            Ok(StreamId { ms, seq: 1 })
+                        } else {
+                            Ok(StreamId { ms, seq: 0 })
+                        }
+                    }
+                    Some(last_val) => {
+                        if ms == last_val.id.ms {
+                            Ok(StreamId {
+                                ms,
+                                seq: last_val.id.seq + 1,
+                            })
+                        } else {
+                            Ok(StreamId { ms, seq: 0 })
+                        }
+                    }
+                }
+            }
+            Some((ms, seq)) => match (ms.parse::<u64>(), seq.parse::<u64>()) {
+                (Ok(ms), Ok(seq)) => Ok(StreamId { ms, seq }),
+                _ => Err(RespValue::syntax()),
+            },
+            _ => Err(RespValue::syntax()),
         }
     }
 
@@ -766,14 +947,6 @@ impl Redis {
         let mut now_empty = false;
         match self.get_live_mut(key) {
             None => result = RespValue::BulkString(None),
-            Some(Entry {
-                value: Value::Str(_),
-                expires_at: _,
-            }) => {
-                result = RespValue::Error(
-                    "WRONGTYPE Operation against a key holding the wrong kind of value".into(),
-                )
-            }
             Some(Entry {
                 value: Value::List(list),
                 expires_at: _,
@@ -788,6 +961,7 @@ impl Redis {
                     }
                 }
             }
+            _ => return RespValue::wrongtype(),
         }
 
         if now_empty {
@@ -800,7 +974,7 @@ impl Redis {
 
 fn handle_blpop(store: &Arc<(Mutex<Redis>, Condvar)>, request: CLIRequest) -> RespValue {
     match request.args {
-        None => return RespValue::Error("No arguments for BLPOP found".into()),
+        None => RespValue::Error("No arguments for BLPOP found".into()),
         Some(args) => {
             let mut args = args.into_iter();
             let list_name = match args.next() {
