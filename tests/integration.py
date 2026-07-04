@@ -231,8 +231,50 @@ def test_functional():
             check_true(f"{label} -> error", False)
         except redis.ResponseError:
             check_true(f"{label} -> error", True)
+    # LPOP без count -> строка первого элемента
+    r.rpush("poplist", "a", "b", "c", "d")
+    check("LPOP single", r.lpop("poplist"), "a")
 
-    
+    # LPOP с count -> список
+    check("LPOP count", r.lpop("poplist", 2), ["b", "c"])   # осталось [d]
+
+    # LPOP последнего -> ключ удаляется
+    check("LPOP last", r.lpop("poplist"), "d")
+    check("LPOP emptied key removed", r.llen("poplist"), 0)  # если EXISTS есть; иначе llen==0
+
+    # LPOP несуществующего -> nil (без count) / None
+    check("LPOP missing", r.lpop("no_such"), None)
+
+    # LPOP с count больше длины -> вернёт сколько есть
+    r.rpush("plist2", "x", "y")
+    check("LPOP count over len", r.lpop("plist2", 10), ["x", "y"])
+
+    # LPOP count=1 возвращает МАССИВ из одного, а не голую строку
+    r.rpush("form", "a", "b")
+    check("LPOP count=1 is list", r.lpop("form", 1), ["a"])   # список, не "a"
+    check("LPOP no-count is str", r.lpop("form"), "b")        # строка, не ["b"]
+
+    # WRONGTYPE
+    r.set("str_pop", "v")
+    try:
+        r.lpop("str_pop")
+        check_true("LPOP on string -> WRONGTYPE", False)
+    except redis.ResponseError as e:
+        check_true("LPOP on string -> WRONGTYPE", "WRONGTYPE" in str(e))
+
+
+    # большой список: заполняем > MAX_PER_NODE элементов, проверяем целостность
+    big = [str(i) for i in range(300)]        # 300 > 128, несколько нод
+    r.rpush("biglist", *big)
+    check("big list llen", r.llen("biglist"), 300)
+    check("big list full range", r.lrange("biglist", 0, -1), big)
+    check("big list cross-node subrange", r.lrange("biglist", 100, 200), big[100:201])
+    check("big list tail", r.lrange("biglist", -50, -1), big[-50:])
+
+    # LPOP через границы нод
+    check("big list lpop 150", r.lpop("biglist", 150), big[:150])
+    check("big list after lpop", r.lrange("biglist", 0, -1), big[150:])
+        
 
 
 def test_ttl():
@@ -249,6 +291,51 @@ def test_ttl():
     r.set("persist", "x")
     time.sleep(0.25)
     check("no TTL persists", r.get("persist"), "x")
+
+
+import threading
+
+def test_blpop():
+    print("\n[redis-py BLPOP]")
+    r = redis.Redis(host=HOST, port=PORT, decode_responses=True, protocol=2)
+
+    # 1. BLPOP на НЕпустом списке — возвращает сразу, как LPOP, но с именем ключа
+    r.rpush("bl_ready", "first")
+    check("BLPOP on ready list", r.blpop("bl_ready", timeout=1), ("bl_ready", "first"))
+
+    # 2. BLPOP с таймаутом на пустом ключе — вернёт None по истечении
+    t0 = time.time()
+    check("BLPOP timeout returns nil", r.blpop("bl_empty", timeout=1), None)
+    elapsed = time.time() - t0
+    check_true("BLPOP waited ~1s", 0.9 <= elapsed <= 1.5)
+
+    # 3. блокирующее пробуждение: один клиент ждёт, другой пушит
+    #    ждущий должен проснуться МГНОВЕННО, не по таймауту
+    result_box = {}
+    def waiter():
+        rr = redis.Redis(host=HOST, port=PORT, decode_responses=True, protocol=2)
+        result_box["res"] = rr.blpop("bl_wake", timeout=5)  # ждём до 5с
+        result_box["t"] = time.time()
+
+    th = threading.Thread(target=waiter)
+    t_start = time.time()
+    th.start()
+    time.sleep(0.3)                 # даём waiter'у точно заблокироваться
+    r.rpush("bl_wake", "payload")   # будим его из ОСНОВНОГО соединения
+    th.join(timeout=3)
+
+    check("BLPOP woken by push", result_box.get("res"), ("bl_wake", "payload"))
+    # проснулся быстро после push, а не досидел до 5с таймаута
+    wake_delay = result_box.get("t", t_start + 99) - t_start
+    check_true("BLPOP woke promptly after push", wake_delay < 2.0)
+
+    # 4. WRONGTYPE: BLPOP на строке — ошибка сразу, без блокировки
+    r.set("bl_str", "x")
+    try:
+        r.blpop("bl_str", timeout=1)
+        check_true("BLPOP on string -> WRONGTYPE", False)
+    except redis.ResponseError as e:
+        check_true("BLPOP on string -> WRONGTYPE", "WRONGTYPE" in str(e))
 
 
 # ----------------------------------------------------------------------
@@ -326,6 +413,7 @@ def main():
         test_ttl()
         test_raw_protocol()
         test_shared_store()
+        test_blpop()
     finally:
         server.terminate()
         server.wait()
