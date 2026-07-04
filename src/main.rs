@@ -590,6 +590,31 @@ impl Redis {
                 }
             },
 
+            "TYPE" => match request.args {
+                None => return RespValue::Error("No arguments found for TYPE command".into()),
+                Some(args) => {
+                    let mut args = args.into_iter();
+                    let key = match args.next() {
+                        None => return RespValue::syntax(),
+                        Some(RespValue::BulkString(Some(s))) | Some(RespValue::SimpleString(s)) => s,
+                        _ => return RespValue::wrongtype()
+                    };
+
+                    if args.next().is_some() {
+                        return RespValue::syntax();
+                    }
+
+                    match self.get_live(&key) {
+                        None => RespValue::SimpleString("none".into()),
+                        Some(Entry { value: Value::Str(_), expires_at:_ }) => RespValue::SimpleString("string".into()),
+                        Some(Entry { value: Value::List(_), expires_at:_ }) => RespValue::SimpleString("list".into())
+                    }
+
+                }
+
+                
+            },
+
             "CLIENT" => RespValue::SimpleString("OK".into()),
             "COMMAND" => RespValue::Array(Some(vec![])),
             "HELLO" => {

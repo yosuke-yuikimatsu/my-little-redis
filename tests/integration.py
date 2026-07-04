@@ -293,6 +293,51 @@ def test_ttl():
     check("no TTL persists", r.get("persist"), "x")
 
 
+def test_type():
+    print("\n[redis-py TYPE]")
+    r = redis.Redis(host=HOST, port=PORT, decode_responses=True, protocol=2)
+
+    # несуществующий ключ -> none
+    check("TYPE missing key", r.type("type_absent"), "none")
+
+    # строка -> string
+    r.set("type_str", "v")
+    check("TYPE string", r.type("type_str"), "string")
+
+    # пустая строка тоже string
+    r.set("type_empty", "")
+    check("TYPE empty string", r.type("type_empty"), "string")
+
+    # список -> list
+    r.rpush("type_list", "a", "b")
+    check("TYPE list", r.type("type_list"), "list")
+
+    # список опустошён LPOP -> ключ удалён -> none
+    r.rpush("type_drain", "x")
+    r.lpop("type_drain")
+    check("TYPE drained list -> none", r.type("type_drain"), "none")
+
+    # истёкший по TTL ключ -> none
+    r.execute_command("SET", "type_ttl", "x", "PX", "100")
+    check("TYPE before expiry", r.type("type_ttl"), "string")
+    time.sleep(0.2)
+    check("TYPE after expiry -> none", r.type("type_ttl"), "none")
+
+    # арность: TYPE без ключа -> ошибка
+    try:
+        r.execute_command("TYPE")
+        check_true("TYPE no key -> error", False)
+    except redis.ResponseError:
+        check_true("TYPE no key -> error", True)
+
+    # арность: лишний аргумент -> ошибка
+    try:
+        r.execute_command("TYPE", "type_str", "extra")
+        check_true("TYPE extra arg -> error", False)
+    except redis.ResponseError:
+        check_true("TYPE extra arg -> error", True)
+
+
 import threading
 
 def test_blpop():
@@ -411,6 +456,7 @@ def main():
     try:
         test_functional()
         test_ttl()
+        test_type()
         test_raw_protocol()
         test_shared_store()
         test_blpop()
