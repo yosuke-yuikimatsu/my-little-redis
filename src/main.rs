@@ -1,12 +1,12 @@
 use std::{
     collections::HashMap,
-    fmt::Display,
+    fmt::{Display, format},
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-    vec,
+    u64, vec,
 };
 
 use my_little_redis::QuickList;
@@ -876,7 +876,101 @@ impl Redis {
                 }
             },
 
+            "XRANGE" => {
+                let mut args = match request.args {
+                    None => return RespValue::Error("No arguments for XRANGE found".into()),
+                    Some(args) => args.into_iter(),
+                };
+
+                let (list_name, start, stop) = match (args.next(), args.next(), args.next()) {
+                    (Some(RespValue::BulkString(Some(list_name))), Some(RespValue::BulkString(Some(start))), Some(RespValue::BulkString(Some(stop)))) => (list_name, start, stop),
+                    (None, _ , _) => return RespValue::Error("syntax error : no arguments found".into()),
+                    (_, None, _) => return RespValue::Error("syntax error : missing start and stop arguments".into()),
+                    (_, _ , None) => return RespValue::Error("syntax error :  missing stop value".into()),
+                    _ => return RespValue::Error("syntax error : Incorrect argument type. Only non-null BulkStrings are accepted".into())
+
+                };
+
+                if args.next().is_some() {
+                    return RespValue::Error(
+                        "syntax error : found more than three arguments".into(),
+                    );
+                }
+
+                let (start, stop) = match (
+                    Redis::parse_stream_id(&start),
+                    Redis::parse_stream_id(&stop),
+                ) {
+                    (Ok((start_ms, start_seq)), Ok((stop_ms, stop_seq))) => (
+                        StreamId {
+                            ms: start_ms,
+                            seq: start_seq.unwrap_or(0),
+                        },
+                        StreamId {
+                            ms: stop_ms,
+                            seq: stop_seq.unwrap_or(u64::MAX),
+                        },
+                    ),
+                    _ => return RespValue::syntax(),
+                };
+
+                if start > stop {
+                    return RespValue::Array(Some(vec![]));
+                }
+
+                match self.get_live(&list_name) {
+                    None => RespValue::Array(Some(vec![])),
+                    Some(Entry {
+                        value: Value::Stream(st),
+                        expires_at: _,
+                    }) => {
+                        let start_idx = st.partition_point(|elem| elem.id < start);
+                        let stop_idx = st.partition_point(|elem| elem.id <= stop);
+                        let mut result: Vec<RespValue> = Vec::new();
+                        for elem in &st[start_idx..stop_idx] {
+                            let mut tmp = Vec::new();
+                            for (key, val) in &elem.fields {
+                                tmp.push(RespValue::BulkString(Some(key.clone())));
+                                tmp.push(RespValue::BulkString(Some(val.clone())));
+                            }
+                            result.push(RespValue::Array(Some(vec![
+                                RespValue::BulkString(Some(format!(
+                                    "{}-{}",
+                                    elem.id.ms, elem.id.seq
+                                ))),
+                                RespValue::Array(Some(tmp)),
+                            ])));
+                        }
+
+                        RespValue::Array(Some(result))
+                    }
+
+                    _ => RespValue::Error(
+                        "WRONGTYPE Operation against a key holding the wrong kind of value".into(),
+                    ),
+                }
+            }
+
             _ => RespValue::Error(String::from("Unknown command")),
+        }
+    }
+
+    fn parse_stream_id(id: &str) -> Result<(u64, Option<u64>), RespValue> {
+        if id == "-" {
+            return Ok((0, Some(0)));
+        }
+        if id == "+" {
+            return Ok((u64::MAX, Some(u64::MAX)));
+        }
+        match id.split_once('-') {
+            None => match id.parse::<u64>() {
+                Ok(val) => Ok((val, None)),
+                Err(_) => Err(RespValue::syntax()),
+            },
+            Some((ms, seq)) => match (ms.parse::<u64>(), seq.parse::<u64>()) {
+                (Ok(ms), Ok(seq)) => Ok((ms, Some(seq))),
+                _ => Err(RespValue::syntax()),
+            },
         }
     }
 
@@ -893,7 +987,7 @@ impl Redis {
                         if ms == 0 {
                             Ok(StreamId { ms, seq: 1 })
                         } else {
-                            Ok(StreamId { ms, seq: 1 })
+                            Ok(StreamId { ms, seq: 0 })
                         }
                     }
                     Some(last_val) => {

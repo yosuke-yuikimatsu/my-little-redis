@@ -469,6 +469,97 @@ def test_xadd():
     c.close()
 
 
+def test_xrange():
+    print("\n[redis-py XRANGE]")
+    r = redis.Redis(host=HOST, port=PORT, decode_responses=True, protocol=2)
+
+    # детерминированный поток: 1-1, 1-2, 2-0, 2-1, 3-0
+    r.xadd("xr", {"a": "1"}, id="1-1")
+    r.xadd("xr", {"a": "2"}, id="1-2")
+    r.xadd("xr", {"temp": "36", "hum": "95"}, id="2-0")
+    r.xadd("xr", {"a": "4"}, id="2-1")
+    r.xadd("xr", {"a": "5"}, id="3-0")
+
+    all_ids = ["1-1", "1-2", "2-0", "2-1", "3-0"]
+
+    def ids(res):
+        return [entry[0] for entry in res]
+
+    # полный диапазон - .. +
+    check("XRANGE - +", ids(r.xrange("xr", "-", "+")), all_ids)
+
+    # поля сохраняются (включая multi-field и порядок значений)
+    check("XRANGE fields preserved",
+          r.xrange("xr", "2-0", "2-0"),
+          [("2-0", {"temp": "36", "hum": "95"})])
+
+    # bare ms: start -> seq 0, stop -> seq MAX
+    check("XRANGE bare ms 2 3", ids(r.xrange("xr", "2", "3")), ["2-0", "2-1", "3-0"])
+    check("XRANGE bare ms same 1 1", ids(r.xrange("xr", "1", "1")), ["1-1", "1-2"])
+
+    # явные ID, инклюзивно с обеих сторон
+    check("XRANGE explicit inclusive", ids(r.xrange("xr", "1-2", "2-0")), ["1-2", "2-0"])
+
+    # один элемент start == stop
+    check("XRANGE single id", ids(r.xrange("xr", "2-1", "2-1")), ["2-1"])
+
+    # start seq отсекает меньшие в том же ms
+    check("XRANGE start seq boundary", ids(r.xrange("xr", "1-2", "+")),
+          ["1-2", "2-0", "2-1", "3-0"])
+
+    # диапазон без совпадений -> пусто
+    check("XRANGE no match high", r.xrange("xr", "5", "9"), [])
+
+    # несуществующий ключ -> пусто
+    check("XRANGE missing key", r.xrange("no_such_stream", "-", "+"), [])
+
+    # start > stop -> пустой массив (дефолтное поведение redis)
+    check("XRANGE start>stop -> empty", r.xrange("xr", "3", "1"), [])
+
+    # WRONGTYPE: строка
+    r.set("xr_str", "v")
+    try:
+        r.xrange("xr_str", "-", "+")
+        check_true("XRANGE on string -> WRONGTYPE", False)
+    except redis.ResponseError as e:
+        check_true("XRANGE on string -> WRONGTYPE", "WRONGTYPE" in str(e))
+
+    # WRONGTYPE: список
+    r.rpush("xr_list", "x")
+    try:
+        r.xrange("xr_list", "-", "+")
+        check_true("XRANGE on list -> WRONGTYPE", False)
+    except redis.ResponseError as e:
+        check_true("XRANGE on list -> WRONGTYPE", "WRONGTYPE" in str(e))
+
+    # битый ID -> ошибка
+    for bad in ("notanid", "1-x", "x-1"):
+        try:
+            r.execute_command("XRANGE", "xr", bad, "+")
+            check_true(f"XRANGE malformed id {bad!r} -> error", False)
+        except redis.ResponseError:
+            check_true(f"XRANGE malformed id {bad!r} -> error", True)
+
+    # арность: слишком мало / слишком много аргументов
+    try:
+        r.execute_command("XRANGE", "xr", "-")
+        check_true("XRANGE missing stop -> error", False)
+    except redis.ResponseError:
+        check_true("XRANGE missing stop -> error", True)
+
+    try:
+        r.execute_command("XRANGE", "xr", "-", "+", "extra")
+        check_true("XRANGE too many args -> error", False)
+    except redis.ResponseError:
+        check_true("XRANGE too many args -> error", True)
+
+    # сырые байты: пустой ответ на несуществующий ключ = *0\r\n
+    c = conn()
+    c.sendall(resp_cmd("XRANGE", "xr_raw_missing", "-", "+"))
+    check("XRANGE raw empty reply", recv_exact(c, len(b"*0\r\n")), b"*0\r\n")
+    c.close()
+
+
 import threading
 
 def test_blpop():
@@ -589,6 +680,7 @@ def main():
         test_ttl()
         test_type()
         test_xadd()
+        test_xrange()
         test_raw_protocol()
         test_shared_store()
         test_blpop()
